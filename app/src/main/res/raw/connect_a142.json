@@ -1,31 +1,31 @@
 {
     "glyphs": {
-        "3": {
+        "1": {
             "track": "3",
             "start": 60,
             "duration": 90,
             "keyframes": [[0.0, 100], [1.0, 0]]
         },
-        "4": {
-            "track": "3",
+        "2": {
+            "track": "2",
             "start": 140,
             "duration": 90,
             "keyframes": [[0.0, 100], [1.0, 0]]
         },
-        "5": {
+        "3": {
             "track": "3",
             "start": 240,
             "duration": 90,
             "keyframes": [[0.0, 100], [1.0, 0]]
         },
-        "6": {
-            "track": "2",
+        "4": {
+            "track": "1",
             "start": 350,
-            "duration": 90,
+            "duration": 120,
             "keyframes": [[0.0, 100], [1.0, 0]]
         },
-        "7": {
-            "track": "3",
+        "5": {
+            "track": "A",
             "start": 540,
             "duration": 90,
             "keyframes": [[0.0, 100], [1.0, 0]]

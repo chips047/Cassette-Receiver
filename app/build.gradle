@@ -20,8 +20,8 @@ android {
         applicationId "com.glyph.receiver"
         minSdk 34
         targetSdk 36
-        versionCode 4
-        versionName "2.2"
+        versionCode 6
+        versionName "3.0"
     }
 
     buildTypes {

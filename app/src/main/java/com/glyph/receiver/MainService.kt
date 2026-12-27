@@ -14,6 +14,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.Process
+import android.os.SystemClock
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.MediaStore
@@ -25,6 +26,7 @@ import com.nothing.ketchum.Common
 import com.nothing.ketchum.GlyphFrame
 import com.nothing.ketchum.GlyphManager
 import com.nothing.ketchum.GlyphException
+import com.nothing.ketchum.GlyphMatrixManager
 
 import java.io.File
 import java.io.InputStream
@@ -32,6 +34,7 @@ import java.io.PrintWriter
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.lang.ref.WeakReference
 import java.net.Socket
 import java.net.ServerSocket
 import java.net.DatagramPacket
@@ -42,10 +45,13 @@ import java.util.UUID
 import java.util.SortedMap
 import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentSkipListMap
+import java.util.concurrent.atomic.AtomicLong
 
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.sin
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -74,6 +80,22 @@ class MainService : Service() {
         CONNECTED
     }
 
+    data class PreviewFrameState(
+        val device_identifier:  String,
+        val is_matrix:          Boolean,
+        val matrix_length:      Int,
+        val maximum_brightness: Int,
+        val channels:           Map<Int, Int>,
+        val is_matrix_open:     Boolean
+    )
+
+    private data class BackroomsLampState(
+        val intensity:         Double,
+        val is_broken:         Boolean,
+        val broken_elapsed:    Double,
+        val received_at_nanos: Long
+    )
+
     // Companion Section
     companion object {
         const val server_port:                             Int    = 7777
@@ -84,18 +106,62 @@ class MainService : Service() {
         private const val notification_identifier:         Int    = 1
         private const val frame_period_ms:                 Int    = 10
         private const val maximum_brightness:              Double = 4095.0
+        private const val matrix_maximum_brightness:       Double = 2047.0
         private const val animation_step_ms:               Long   = 16L
         private const val initial_capacity:                Int    = 50000
         private const val batch_size:                      Int    = 1000
         private const val socket_timeout_ms:               Int    = 10000
         private const val device_identifier_4a:            String = "25111"
         private const val device_identifier_4b:            String = "25131"
+        private const val matrix_length_3:                 Int    = 25
+        private const val matrix_length_4a_pro:            Int    = 13
 
         private val mutable_connection_state = MutableStateFlow(ConnectionStatus.DISCONNECTED)
         val connection_state: StateFlow<ConnectionStatus> = mutable_connection_state.asStateFlow()
 
         private val mutable_client_endpoint = MutableStateFlow<String?>(null)
         val client_endpoint: StateFlow<String?> = mutable_client_endpoint.asStateFlow()
+
+        private val mutable_preview_frame = MutableStateFlow<PreviewFrameState?>(null)
+        val preview_frame: StateFlow<PreviewFrameState?> = mutable_preview_frame.asStateFlow()
+
+        @Volatile private var preview_enabled: Boolean          = false
+        @Volatile private var override_device_identifier: String? = null
+        @Volatile private var active_instance: WeakReference<MainService>? = null
+
+        fun set_preview_enabled(enabled: Boolean): Unit {
+            preview_enabled = enabled
+
+            val service: MainService? = active_instance?.get()
+
+            if (!enabled) {
+                mutable_preview_frame.value = null
+                return
+            }
+
+            service?.publish_preview_snapshot(emptyMap(), false)
+        }
+
+        fun set_preview_override_device(device_identifier: String?): Unit {
+            override_device_identifier = device_identifier
+            active_instance?.get()?.apply_preview_device_change()
+        }
+
+        fun get_effective_device_identifier(): String? {
+            return override_device_identifier ?: active_instance?.get()?.detect_device_identifier()
+        }
+
+        fun trigger_preview_connect(): Unit {
+            active_instance?.get()?.play_preview_isolated_animation(true)
+        }
+
+        fun trigger_preview_disconnect(): Unit {
+            active_instance?.get()?.play_preview_isolated_animation(false)
+        }
+
+        fun trigger_preview_pulse_a(): Unit {
+            active_instance?.get()?.handle_pulse_action(JSONObject().put("track", "A"))
+        }
 
         private fun build_device_track_map(tracks: Map<String, IntArray>): Map<String, IntArray> {
             val result_map: MutableMap<String, IntArray> = tracks.toMutableMap()
@@ -125,49 +191,83 @@ class MainService : Service() {
 
             return result_map
         }
+
+        private fun build_matrix_track_map(row_counts: IntArray): Map<String, IntArray> {
+            val result_map: MutableMap<String, IntArray> = mutableMapOf<String, IntArray>()
+            val matrix_width: Int                        = row_counts.maxOrNull() ?: 0
+            val all_channels: MutableList<Int>           = mutableListOf<Int>()
+
+            for (row_index in row_counts.indices) {
+                val row_width: Int       = row_counts[row_index]
+                val start_column: Int    = (matrix_width - row_width) / 2
+                val row_channels: IntArray = IntArray(row_width) { segment_index: Int ->
+                    row_index * matrix_width + start_column + segment_index
+                }
+
+                result_map[(row_index + 1).toString()] = row_channels
+                all_channels.addAll(row_channels.toList())
+            }
+
+            result_map["A"] = all_channels.toIntArray()
+
+            return result_map
+        }
     }
 
     // Properties Section
-    private var active_client_socket:            Socket?                                = null
-    private var is_glyph_initialized:            Boolean                                = false
-    private var is_session_opened:                Boolean                                = false
+    private var active_client_socket:                  Socket?                                = null
+    private var is_glyph_initialized:                  Boolean                                = false
+    private var is_session_opened:                     Boolean                                = false
 
-    private var server_socket:                   ServerSocket?                          = null
-    private var udp_socket:                      DatagramSocket?                        = null
-    private var glyph_manager:                   GlyphManager?                          = null
-    private var wake_lock:                       PowerManager.WakeLock?                 = null
-    private var wifi_lock:                       WifiManager.WifiLock?                  = null
-    private var low_latency_wifi_lock:           WifiManager.WifiLock?                  = null
-    private var multicast_lock:                  WifiManager.MulticastLock?             = null
-    private var connection_sound:                MediaPlayer?                           = null
-    private var disconnection_sound:             MediaPlayer?                           = null
-    private var animation_job:                   Job?                                   = null
-    private var connect_animation_job:           Job?                                   = null
-    private var current_device_identifier:       String?                                = null
-    private var current_track_map:               Map<String, IntArray>?                 = null
+    private var server_socket:                         ServerSocket?                          = null
+    private var udp_socket:                            DatagramSocket?                        = null
+    private var glyph_manager:                         GlyphManager?                          = null
+    private var glyph_matrix_manager:                  GlyphMatrixManager?                    = null
+    private var wake_lock:                             PowerManager.WakeLock?                 = null
+    private var wifi_lock:                             WifiManager.WifiLock?                  = null
+    private var low_latency_wifi_lock:                 WifiManager.WifiLock?                  = null
+    private var multicast_lock:                        WifiManager.MulticastLock?             = null
+    private var connection_sound:                      MediaPlayer?                           = null
+    private var disconnection_sound:                   MediaPlayer?                           = null
+    private var animation_job:                         Job?                                   = null
+    private var connect_animation_job:                 Job?                                   = null
+    private var backrooms_lamp_job:                    Job?                                   = null
+    private var current_device_identifier:             String?                                = null
+    private var current_track_map:                     Map<String, IntArray>?                 = null
 
-    private var timeline_built:                  Boolean                                = false
-    private var socket_server_started:           Boolean                                = false
-    private var udp_server_started:              Boolean                                = false
-    private var maximum_timeline_ms:             Long                                   = 0L
-    private var connect_animation_maximum_ms:    Long                                   = 0L
-    private var disconnect_animation_maximum_ms: Long                                   = 0L
-    private var playback_speed:                  Double                                 = 1.0
-    private var current_timeline_position:       Double                                 = 0.0
+    @Volatile private var backrooms_lamp_state:        BackroomsLampState?                    = null
+    @Volatile private var backrooms_lamp_active:       Boolean                                = false
+    @Volatile private var isolated_animation_active:   Boolean                                = false
+    private var backrooms_lamp_was_playing:            Boolean                                = false
 
-    private val timeline_mutex:                  Mutex                                  = Mutex()
-    private val playback_executor                                                       = Executors.newSingleThreadExecutor { runnable: Runnable ->
+    @Volatile private var timeline_built:              Boolean                                = false
+    private var socket_server_started:                 Boolean                                = false
+    private var udp_server_started:                    Boolean                                = false
+    @Volatile private var maximum_timeline_ms:         Long                                   = 0L
+    private var connect_animation_maximum_ms:          Long                                   = 0L
+    private var disconnect_animation_maximum_ms:       Long                                   = 0L
+    @Volatile private var playback_speed:              Double                                 = 1.0
+    @Volatile private var current_timeline_position:   Double                                 = 0.0
+
+    @Volatile private var base_frame_channels:         Map<Int, Int>                          = emptyMap()
+    private val active_pulse_levels:                   ConcurrentHashMap<String, Map<Int, Int>> = ConcurrentHashMap<String, Map<Int, Int>>()
+    private val pulse_jobs:                            ConcurrentHashMap<String, Job>         = ConcurrentHashMap<String, Job>()
+    private val pulse_tokens:                          ConcurrentHashMap<String, Long>        = ConcurrentHashMap<String, Long>()
+    private val pulse_token_source:                    AtomicLong                             = AtomicLong(0L)
+
+    private val timeline_mutex:                        Mutex                                  = Mutex()
+    private val playback_executor                                                             = Executors.newSingleThreadExecutor { runnable: Runnable ->
         Thread(runnable, "GlyphPlaybackThread").apply {
             priority = Thread.MAX_PRIORITY
         }
     }
-    private val playback_dispatcher                                                     = playback_executor.asCoroutineDispatcher()
-    private val service_scope:                   CoroutineScope                         = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val playback_dispatcher                                                           = playback_executor.asCoroutineDispatcher()
+    private val service_scope:                         CoroutineScope                         = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    private val glyph_map:                       ConcurrentHashMap<String, JSONObject> = ConcurrentHashMap<String, JSONObject>(initial_capacity)
-    private val precomputed_events:              ConcurrentSkipListMap<Long, IntArray>  = ConcurrentSkipListMap<Long, IntArray>()
-    private val connect_animation_events:        SortedMap<Long, IntArray>              = sortedMapOf<Long, IntArray>()
-    private val disconnect_animation_events:     SortedMap<Long, IntArray>              = sortedMapOf<Long, IntArray>()
+    private val glyph_map:                             ConcurrentHashMap<String, JSONObject>  = ConcurrentHashMap<String, JSONObject>(initial_capacity)
+    @Volatile private var precomputed_events:          SortedMap<Long, IntArray>              = sortedMapOf<Long, IntArray>()
+    private val connect_animation_events:              SortedMap<Long, IntArray>              = sortedMapOf<Long, IntArray>()
+    private val disconnect_animation_events:           SortedMap<Long, IntArray>              = sortedMapOf<Long, IntArray>()
 
     // Track Configurations Section
     private val track_map_phone_1: Map<String, IntArray> = build_device_track_map(
@@ -215,36 +315,80 @@ class MainService : Service() {
         )
     )
 
+    private val track_map_phone_3: Map<String, IntArray> = build_matrix_track_map(
+        intArrayOf(
+            7,
+            11,
+            15,
+            17,
+            19,
+            21, 21,
+            23, 23,
+            25, 25, 25, 25, 25, 25, 25,
+            23, 23,
+            21, 21,
+            19,
+            17,
+            15,
+            11,
+            7
+        )
+    )
+
     private val track_map_phone_4a: Map<String, IntArray> = build_segmented_bar_track_map(7)
     private val track_map_phone_4b: Map<String, IntArray> = build_segmented_bar_track_map(5)
 
+    private val track_map_phone_4a_pro: Map<String, IntArray> = build_matrix_track_map(
+        intArrayOf(
+            5,
+            9,
+            11, 11,
+            13, 13, 13, 13, 13,
+            11, 11,
+            9,
+            5
+        )
+    )
+
     private val track_map_by_model: Map<String, Map<String, IntArray>> = mapOf(
-        "20111"  to track_map_phone_1,
-        "A063"   to track_map_phone_1,
+        "20111"             to track_map_phone_1,
+        "A063"              to track_map_phone_1,
 
-        "22111"  to track_map_phone_2,
-        "A065"   to track_map_phone_2,
-        "AIN065" to track_map_phone_2,
+        "22111"             to track_map_phone_2,
+        "A065"              to track_map_phone_2,
+        "AIN065"            to track_map_phone_2,
 
-        "23111"  to track_map_phone_2a,
-        "23113"  to track_map_phone_2a,
-        "A142"   to track_map_phone_2a,
-        "A142P"  to track_map_phone_2a,
+        "23111"             to track_map_phone_2a,
+        "23113"             to track_map_phone_2a,
+        "A142"              to track_map_phone_2a,
+        "A142P"             to track_map_phone_2a,
 
-        "24111"  to track_map_phone_3a,
-        "A059"   to track_map_phone_3a,
-        "A059P"  to track_map_phone_3a,
+        Glyph.DEVICE_23112  to track_map_phone_3,
+        "23112"             to track_map_phone_3,
+        "A024"              to track_map_phone_3,
 
-        "25111"  to track_map_phone_4a,
-        "A069"   to track_map_phone_4a,
+        "24111"             to track_map_phone_3a,
+        "A059"              to track_map_phone_3a,
+        "A059P"             to track_map_phone_3a,
 
-        "25131"  to track_map_phone_4b,
-        "A009P"  to track_map_phone_4b
+        "25111"             to track_map_phone_4a,
+        "A069"              to track_map_phone_4a,
+
+        Glyph.DEVICE_25111p to track_map_phone_4a_pro,
+        "25111p"            to track_map_phone_4a_pro,
+        "25111P"            to track_map_phone_4a_pro,
+        "A069P"             to track_map_phone_4a_pro,
+        "A069B"             to track_map_phone_4a_pro,
+
+        "25131"             to track_map_phone_4b,
+        "A009P"             to track_map_phone_4b
     )
 
     // Lifecycle Section
     override fun onCreate(): Unit {
         super.onCreate()
+
+        active_instance = WeakReference(this)
 
         elevate_process_priority()
         acquire_screen_lock()
@@ -258,6 +402,8 @@ class MainService : Service() {
         flags:            Int,
         start_identifier: Int
     ): Int {
+        active_instance = WeakReference(this)
+
         elevate_process_priority()
         start_foreground_notification()
         ensure_device_registered_immediately()
@@ -270,7 +416,109 @@ class MainService : Service() {
 
     override fun onDestroy(): Unit {
         cleanup()
+
+        if (active_instance?.get() === this) {
+            active_instance = null
+        }
+
         super.onDestroy()
+    }
+
+    // Preview Control Section
+    private fun is_hardware_output_enabled(): Boolean {
+        return override_device_identifier == null
+    }
+
+    private fun resolve_effective_device_identifier(): String? {
+        return override_device_identifier ?: detect_device_identifier()
+    }
+
+    private fun publish_preview_snapshot(
+        active_channels: Map<Int, Int>,
+        is_matrix_open:  Boolean
+    ): Unit {
+        if (!preview_enabled) {
+            return
+        }
+
+        val device_identifier: String = current_device_identifier ?: resolve_effective_device_identifier() ?: return
+        val matrix_device: Boolean    = is_matrix_device(device_identifier)
+        val matrix_len: Int           = if (matrix_device) resolve_matrix_length(device_identifier) else 0
+        val max_value: Int            = if (matrix_device) matrix_maximum_brightness.roundToInt() else maximum_brightness.roundToInt()
+
+        mutable_preview_frame.value = PreviewFrameState(
+            device_identifier  = device_identifier,
+            is_matrix          = matrix_device,
+            matrix_length      = matrix_len,
+            maximum_brightness = max_value,
+            channels           = HashMap(active_channels),
+            is_matrix_open     = matrix_device && is_matrix_open
+        )
+    }
+
+    private fun apply_preview_device_change(): Unit {
+        cancel_animation_job()
+        cancel_pulse_jobs()
+        connect_animation_job?.cancel()
+        connect_animation_job     = null
+        isolated_animation_active = false
+        base_frame_channels       = emptyMap()
+
+        val resolved_identifier: String? = resolve_effective_device_identifier()
+        current_device_identifier        = resolved_identifier
+        current_track_map                = if (resolved_identifier != null) track_map_by_model[resolved_identifier] else null
+
+        if (resolved_identifier != null) {
+            preload_animation_json_only(resolved_identifier)
+        }
+
+        else {
+            connect_animation_events.clear()
+            disconnect_animation_events.clear()
+            connect_animation_maximum_ms    = 0L
+            disconnect_animation_maximum_ms = 0L
+        }
+
+        if (glyph_map.isNotEmpty()) {
+            service_scope.launch {
+                timeline_mutex.withLock {
+                    build_timeline_internal()
+                }
+            }
+        }
+
+        publish_preview_snapshot(emptyMap(), false)
+    }
+
+    private fun play_preview_isolated_animation(is_connect: Boolean): Unit {
+        val device_identifier: String = current_device_identifier ?: resolve_effective_device_identifier() ?: return
+
+        if (connect_animation_events.isEmpty() && disconnect_animation_events.isEmpty()) {
+            preload_animation_json_only(device_identifier)
+        }
+
+        if (is_connect) {
+            if (connect_animation_events.isEmpty()) {
+                return
+            }
+
+            play_isolated_animation(
+                events          = connect_animation_events,
+                maximum_ms      = connect_animation_maximum_ms,
+                close_on_finish = true
+            )
+            return
+        }
+
+        if (disconnect_animation_events.isEmpty()) {
+            return
+        }
+
+        play_isolated_animation(
+            events          = disconnect_animation_events,
+            maximum_ms      = disconnect_animation_maximum_ms,
+            close_on_finish = true
+        )
     }
 
     // Process Priority Section
@@ -384,8 +632,9 @@ class MainService : Service() {
             }
 
             play_isolated_animation(
-                connect_animation_events,
-                connect_animation_maximum_ms
+                events          = connect_animation_events,
+                maximum_ms      = connect_animation_maximum_ms,
+                close_on_finish = true
             )
         }
 
@@ -412,8 +661,9 @@ class MainService : Service() {
 
             if (disconnect_animation_events.isNotEmpty()) {
                 play_isolated_animation(
-                    disconnect_animation_events,
-                    disconnect_animation_maximum_ms
+                    events          = disconnect_animation_events,
+                    maximum_ms      = disconnect_animation_maximum_ms,
+                    close_on_finish = true
                 )
             }
 
@@ -426,57 +676,110 @@ class MainService : Service() {
     }
 
     private fun play_isolated_animation(
-        events:     SortedMap<Long, IntArray>,
-        maximum_ms: Long
+        events:          SortedMap<Long, IntArray>,
+        maximum_ms:      Long,
+        close_on_finish: Boolean
     ): Unit {
+        if (events.isEmpty()) {
+            return
+        }
+
         connect_animation_job?.cancel()
+
+        val events_snapshot: SortedMap<Long, IntArray> = sortedMapOf<Long, IntArray>().apply {
+            putAll(events)
+        }
 
         connect_animation_job = service_scope.launch(playback_dispatcher) {
             elevate_process_priority()
+            isolated_animation_active = true
 
-            val state: MutableMap<Int, Int> = mutableMapOf<Int, Int>()
-            var position: Double            = 0.0
-            var last_real_time: Long        = System.currentTimeMillis()
+            try {
+                val state: MutableMap<Int, Int> = mutableMapOf<Int, Int>()
 
-            while (isActive && position <= maximum_ms) {
-                val current_time: Long = System.currentTimeMillis()
-                val delta_time: Long   = current_time - last_real_time
-
-                last_real_time         = current_time
-                position              += delta_time
-
-                val previous_position: Long = (position - delta_time).toLong().coerceAtLeast(0L)
-                val window: SortedMap<Long, IntArray> = events.subMap(
-                    previous_position,
-                    position.toLong() + 1L
-                )
-
-                var has_changed: Boolean = false
-
-                for (event_array in window.values) {
+                for ((_, event_array) in events_snapshot.headMap(1L)) {
                     for (index in event_array.indices step 2) {
                         state[event_array[index]] = event_array[index + 1]
                     }
-
-                    has_changed = true
                 }
 
-                if (has_changed) {
-                    val frame_channels: Map<Int, Int> = state.filterValues { value: Int -> value > 0 }
+                update_glyph_frame(state.filterValues { value: Int -> value > 0 })
 
-                    update_glyph_frame(frame_channels)
+                var last_processed_ms: Long = 0L
+                var position: Double        = 0.0
+                var last_real_time: Long    = SystemClock.elapsedRealtime()
+
+                while (isActive && last_processed_ms < maximum_ms) {
+                    delay(animation_step_ms)
+
+                    val current_time: Long = SystemClock.elapsedRealtime()
+                    val delta_time: Long   = (current_time - last_real_time).coerceAtLeast(0L)
+
+                    last_real_time  = current_time
+                    position       += delta_time
+
+                    val window_start: Long = last_processed_ms + 1L
+                    val window_end: Long   = position.toLong() + 1L
+
+                    if (window_end <= window_start) {
+                        continue
+                    }
+
+                    val window: SortedMap<Long, IntArray> = events_snapshot.subMap(
+                        window_start,
+                        window_end
+                    )
+
+                    last_processed_ms = window_end - 1L
+
+                    if (window.isEmpty()) {
+                        continue
+                    }
+
+                    var has_changed: Boolean = false
+
+                    for (event_array in window.values) {
+                        for (index in event_array.indices step 2) {
+                            state[event_array[index]] = event_array[index + 1]
+                        }
+
+                        has_changed = true
+                    }
+
+                    if (has_changed) {
+                        update_glyph_frame(state.filterValues { value: Int -> value > 0 })
+                    }
                 }
+            }
 
-                delay(animation_step_ms)
+            finally {
+                isolated_animation_active = false
+
+                if (
+                    close_on_finish &&
+                    !backrooms_lamp_active &&
+                    animation_job?.isActive != true &&
+                    active_pulse_levels.isEmpty()
+                ) {
+                    turn_off_all_channels()
+                }
             }
         }
     }
 
-    private fun preload_animations(): Unit {
-        val device_identifier: String = current_device_identifier ?: return
+    private fun release_animation_sounds(): Unit {
+        connection_sound?.release()
+        connection_sound = null
 
-        connection_sound    = MediaPlayer.create(this, R.raw.connect)
-        disconnection_sound = MediaPlayer.create(this, R.raw.disconnect)
+        disconnection_sound?.release()
+        disconnection_sound = null
+    }
+
+    private fun preload_animation_json_only(device_identifier: String): Unit {
+        connect_animation_events.clear()
+        disconnect_animation_events.clear()
+        connect_animation_maximum_ms    = 0L
+        disconnect_animation_maximum_ms = 0L
 
         val connect_json: JSONObject?    = load_model_json("connect", device_identifier)
         val disconnect_json: JSONObject? = load_model_json("disconnect", device_identifier)
@@ -488,6 +791,17 @@ class MainService : Service() {
         if (disconnect_json != null) {
             disconnect_animation_maximum_ms = precompile_animation_events(disconnect_json, disconnect_animation_events)
         }
+    }
+
+    private fun preload_animations(): Unit {
+        val device_identifier: String = current_device_identifier ?: return
+
+        release_animation_sounds()
+
+        connection_sound    = MediaPlayer.create(this, R.raw.connect)
+        disconnection_sound = MediaPlayer.create(this, R.raw.disconnect)
+
+        preload_animation_json_only(device_identifier)
     }
 
     private fun extract_glyphs_array(json_object: JSONObject): JSONArray? {
@@ -551,11 +865,40 @@ class MainService : Service() {
         name:              String,
         device_identifier: String
     ): JSONObject? {
-        val candidate_names: List<String> = listOf(
-            "${name}_${device_identifier}".lowercase(),
-            "${name}_24111",
-            "${name}_a059"
-        ).distinct()
+        val candidate_names: List<String> = if (is_matrix_device(device_identifier)) {
+            val model_code: String = if (resolve_matrix_length(device_identifier) == matrix_length_4a_pro) {
+                "a069p"
+            }
+
+            else {
+                "a024"
+            }
+
+            listOf(
+                "${name}_${device_identifier}".lowercase(),
+                "${name}_${model_code}"
+            ).distinct()
+        }
+
+        else {
+            val fallback_code: String? = when (device_identifier.uppercase()) {
+                "20111", "A063"                   -> "a063"
+                "22111", "A065", "AIN065"         -> "a065"
+                "23111", "A142"                   -> "a142"
+                "23113", "A142P"                  -> "a142p"
+                "24111", "A059", "A059P"          -> "a059"
+                "25111", "A069"                   -> "a069"
+                "25131", "A009P"                  -> "a009p"
+                else                              -> null
+            }
+
+            listOfNotNull(
+                "${name}_${device_identifier}".lowercase(),
+                fallback_code?.let { "${name}_${it}" },
+                "${name}_24111",
+                "${name}_a059"
+            ).distinct()
+        }
 
         for (candidate in candidate_names) {
             val resource_identifier: Int = resources.getIdentifier(
@@ -587,6 +930,27 @@ class MainService : Service() {
     private fun detect_device_identifier(): String? {
         val model: String  = Build.MODEL.uppercase()
         val device: String = Build.DEVICE.uppercase()
+
+        val matrix_length: Int = try {
+            Common.getDeviceMatrixLength()
+        }
+
+        catch (exception: Exception) {
+            0
+        }
+
+        if (matrix_length == matrix_length_3 || model.contains("A024") || device.contains("23112")) {
+            return Glyph.DEVICE_23112
+        }
+
+        if (
+            matrix_length == matrix_length_4a_pro ||
+            model.contains("A069P") ||
+            model.contains("A069B") ||
+            device.contains("25111P")
+        ) {
+            return Glyph.DEVICE_25111p
+        }
 
         if (Common.is20111() || model.contains("A063") || device.contains("20111")) {
             return Glyph.DEVICE_20111
@@ -620,19 +984,52 @@ class MainService : Service() {
     }
 
     private fun ensure_device_registered_immediately(): Unit {
-        if (current_track_map != null && current_device_identifier != null) {
+        val effective_identifier: String = resolve_effective_device_identifier() ?: return
+
+        if (current_device_identifier == effective_identifier && current_track_map != null) {
             return
         }
 
-        val detected_identifier: String = detect_device_identifier() ?: return
-        current_device_identifier       = detected_identifier
-        current_track_map               = track_map_by_model[detected_identifier]
+        current_device_identifier = effective_identifier
+        current_track_map         = track_map_by_model[effective_identifier]
     }
 
     private fun initialize_glyph_manager(): Unit {
         ensure_device_registered_immediately()
 
-        if (!is_glyph_initialized || glyph_manager == null) {
+        val hardware_identifier: String? = detect_device_identifier()
+
+        if (hardware_identifier != null && is_matrix_device(hardware_identifier)) {
+            if (!is_glyph_initialized || glyph_matrix_manager == null) {
+                glyph_matrix_manager = GlyphMatrixManager.getInstance(applicationContext)
+
+                glyph_matrix_manager?.init(object : GlyphMatrixManager.Callback {
+                    override fun onServiceConnected(name: ComponentName?): Unit {
+                        is_glyph_initialized = true
+                        register_matrix_device()
+                    }
+
+                    override fun onServiceDisconnected(name: ComponentName?): Unit {
+                        is_glyph_initialized = false
+                        is_session_opened    = false
+
+                        service_scope.launch {
+                            delay(1000L)
+
+                            if (!is_glyph_initialized) {
+                                initialize_glyph_manager()
+                            }
+                        }
+                    }
+                })
+            }
+
+            else if (!is_session_opened) {
+                register_matrix_device()
+            }
+        }
+
+        else if (hardware_identifier != null && (!is_glyph_initialized || glyph_manager == null)) {
             glyph_manager = GlyphManager.getInstance(applicationContext)
 
             glyph_manager?.init(object : GlyphManager.Callback {
@@ -643,7 +1040,7 @@ class MainService : Service() {
 
                 override fun onServiceDisconnected(name: ComponentName?): Unit {
                     is_glyph_initialized = false
-                    is_session_opened     = false
+                    is_session_opened    = false
 
                     glyph_manager?.closeSession()
 
@@ -658,7 +1055,7 @@ class MainService : Service() {
             })
         }
 
-        else if (!is_session_opened) {
+        else if (hardware_identifier != null && !is_session_opened) {
             register_device_and_open_session()
         }
 
@@ -675,14 +1072,62 @@ class MainService : Service() {
         }
     }
 
-    private fun register_device_and_open_session(): Unit {
-        val detected_identifier: String = detect_device_identifier() ?: return
+    private fun register_matrix_device(): Unit {
+        val hardware_identifier: String = detect_device_identifier() ?: return
 
-        current_device_identifier = detected_identifier
-        current_track_map         = track_map_by_model[detected_identifier]
+        if (override_device_identifier == null) {
+            current_device_identifier = hardware_identifier
+            current_track_map         = track_map_by_model[hardware_identifier]
+        }
 
         try {
-            glyph_manager?.register(detected_identifier)
+            glyph_matrix_manager?.register(hardware_identifier)
+
+            is_session_opened = true
+
+            preload_animations()
+        }
+
+        catch (exception: Exception) {
+            Log.e(log_tag, "Failed to register matrix device: ${exception.message}")
+
+            is_session_opened = false
+
+            service_scope.launch {
+                delay(800L)
+
+                if (!is_session_opened) {
+                    try {
+                        glyph_matrix_manager?.register(hardware_identifier)
+
+                        is_session_opened = true
+
+                        preload_animations()
+                    }
+
+                    catch (retry_exception: Exception) {
+                        Log.e(log_tag, "Retry matrix register failed: ${retry_exception.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun register_device_and_open_session(): Unit {
+        val hardware_identifier: String = detect_device_identifier() ?: return
+
+        if (override_device_identifier == null) {
+            current_device_identifier = hardware_identifier
+            current_track_map         = track_map_by_model[hardware_identifier]
+        }
+
+        if (is_matrix_device(hardware_identifier)) {
+            register_matrix_device()
+            return
+        }
+
+        try {
+            glyph_manager?.register(hardware_identifier)
             glyph_manager?.openSession()
 
             is_session_opened = true
@@ -748,7 +1193,7 @@ class MainService : Service() {
                     put("service", "cassette_receiver")
                     put("status", "ready")
                     put("tcp_port", server_port)
-                    put("device", current_device_identifier ?: "unknown")
+                    put("device", resolve_effective_device_identifier() ?: "unknown")
                 }
 
                 val reply_bytes: ByteArray = (reply_json.toString() + "\n").toByteArray()
@@ -792,7 +1237,7 @@ class MainService : Service() {
             server_socket         = server
             socket_server_started = true
 
-            while (true) {
+            while (service_scope.isActive) {
                 val client_socket: Socket = server.accept()
 
                 active_client_socket?.let { previous_socket: Socket ->
@@ -824,7 +1269,13 @@ class MainService : Service() {
         }
 
         catch (exception: Exception) {
-            Log.e(log_tag, "Socket server error: ${exception.message}")
+            if (service_scope.isActive) {
+                Log.e(log_tag, "Socket server error: ${exception.message}")
+            }
+        }
+
+        finally {
+            socket_server_started = false
         }
     }
 
@@ -904,7 +1355,7 @@ class MainService : Service() {
     ): Unit {
         try {
             val json_command: JSONObject = JSONObject(command_line)
-            val action: String            = json_command.optString("action")
+            val action: String           = json_command.optString("action")
 
             when (action) {
                 "load" -> {
@@ -937,6 +1388,14 @@ class MainService : Service() {
 
                 "pulse" -> {
                     handle_pulse_action(json_command)
+                }
+
+                "backrooms_lamp" -> {
+                    handle_backrooms_lamp_action(json_command)
+                }
+
+                "backrooms_lamp_clear" -> {
+                    clear_backrooms_lamp_override()
                 }
 
                 "set_speed" -> {
@@ -1066,7 +1525,7 @@ class MainService : Service() {
     private suspend fun handle_load_action(json_object: JSONObject): Unit {
         timeline_mutex.withLock {
             glyph_map.clear()
-            precomputed_events.clear()
+            precomputed_events = sortedMapOf<Long, IntArray>()
 
             timeline_built = false
 
@@ -1080,7 +1539,7 @@ class MainService : Service() {
                     val glyph: JSONObject  = glyphs.getJSONObject(index)
                     val identifier: String = glyph.optString("id", UUID.randomUUID().toString())
 
-                    if (glyph.has("effect") && glyph.has("effect_to_glyphs")) {
+                    if (glyph.has("effect_to_glyphs")) {
                         unpack_effect_glyphs(identifier, glyph)
                     }
 
@@ -1111,7 +1570,7 @@ class MainService : Service() {
                 remove_effect_glyphs(identifier)
                 glyph_map.remove(identifier)
 
-                if (glyph.has("effect") && glyph.has("effect_to_glyphs")) {
+                if (glyph.has("effect_to_glyphs")) {
                     unpack_effect_glyphs(identifier, glyph)
                 }
 
@@ -1126,27 +1585,145 @@ class MainService : Service() {
     }
 
     private fun handle_pulse_action(json_object: JSONObject): Unit {
+        if (backrooms_lamp_active) {
+            return
+        }
+
         val track_name: String = json_object.optString("track", null) ?: return
         val channels: IntArray = resolve_track_channels(track_name) ?: return
+        val token: Long        = pulse_token_source.incrementAndGet()
 
-        service_scope.launch(playback_dispatcher) {
+        pulse_tokens[track_name] = token
+        pulse_jobs.remove(track_name)?.cancel()
+
+        val job: Job = service_scope.launch(playback_dispatcher) {
             elevate_process_priority()
 
-            val duration_ms: Long = 200L
-            val steps: Int        = (duration_ms / animation_step_ms).toInt()
+            try {
+                val duration_ms: Long = 200L
+                val steps: Int        = (duration_ms / animation_step_ms).toInt()
 
-            for (step in 0 .. steps) {
-                val progress: Double   = step.toDouble() / steps
-                val eased: Double      = 1.0 - (1.0 - progress).pow(2)
-                val brightness: Int    = convert_brightness(100.0 * (1.0 - eased))
+                for (step in 0 .. steps) {
+                    if (pulse_tokens[track_name] != token) {
+                        return@launch
+                    }
 
-                update_glyph_frame(channels.associateWith { brightness })
+                    val progress: Double = step.toDouble() / steps
+                    val eased: Double    = 1.0 - (1.0 - progress).pow(2)
+                    val brightness: Int  = convert_brightness(100.0 * (1.0 - eased))
 
-                delay(animation_step_ms)
+                    if (brightness > 0) {
+                        active_pulse_levels[track_name] = channels.associateWith { brightness }
+                    }
+
+                    else {
+                        active_pulse_levels.remove(track_name)
+                    }
+
+                    if (!backrooms_lamp_active && !isolated_animation_active) {
+                        update_composite_frame()
+                    }
+
+                    delay(animation_step_ms)
+                }
             }
 
-            update_glyph_frame(channels.associateWith { 0 })
+            finally {
+                if (pulse_tokens[track_name] == token) {
+                    active_pulse_levels.remove(track_name)
+                    pulse_jobs.remove(track_name)
+
+                    if (!backrooms_lamp_active && !isolated_animation_active) {
+                        if (animation_job?.isActive != true && active_pulse_levels.isEmpty()) {
+                            turn_off_all_channels()
+                        }
+
+                        else {
+                            update_composite_frame()
+                        }
+                    }
+                }
+            }
         }
+
+        pulse_jobs[track_name] = job
+    }
+
+    private fun handle_backrooms_lamp_action(json_object: JSONObject): Unit {
+        val requested_intensity: Double = json_object.optDouble("intensity", 0.0)
+        val requested_elapsed: Double   = json_object.optDouble("broken_elapsed", 0.0)
+
+        val next_state: BackroomsLampState = BackroomsLampState(
+            intensity         = if (requested_intensity.isFinite()) requested_intensity.coerceIn(0.0, 1.0) else 0.0,
+            is_broken         = json_object.optBoolean("broken", false),
+            broken_elapsed    = if (requested_elapsed.isFinite()) requested_elapsed.coerceAtLeast(0.0) else 0.0,
+            received_at_nanos = System.nanoTime()
+        )
+
+        service_scope.launch(playback_dispatcher) {
+            if (!backrooms_lamp_active) {
+                backrooms_lamp_was_playing = animation_job?.isActive == true
+                backrooms_lamp_active      = true
+                backrooms_lamp_job         = service_scope.launch(playback_dispatcher) {
+                    while (isActive && backrooms_lamp_active) {
+                        render_backrooms_lamp_frame()
+                        delay(animation_step_ms)
+                    }
+                }
+            }
+
+            backrooms_lamp_state = next_state
+        }
+    }
+
+    private fun clear_backrooms_lamp_override(): Unit {
+        service_scope.launch(playback_dispatcher) {
+            if (!backrooms_lamp_active) {
+                return@launch
+            }
+
+            backrooms_lamp_active = false
+            backrooms_lamp_state  = null
+            backrooms_lamp_job?.cancel()
+            backrooms_lamp_job    = null
+
+            val should_resume_playback: Boolean = backrooms_lamp_was_playing
+            backrooms_lamp_was_playing          = false
+
+            if (should_resume_playback && animation_job?.isActive != true) {
+                play_from_timeline(current_timeline_position.toLong())
+            }
+
+            else {
+                restore_timeline_frame(current_timeline_position.toLong())
+            }
+        }
+    }
+
+    private fun render_backrooms_lamp_frame(): Unit {
+        val state: BackroomsLampState = backrooms_lamp_state ?: return
+        val channels: IntArray        = resolve_track_channels("A") ?: return
+        val elapsed_seconds: Double   = state.broken_elapsed +
+                (System.nanoTime() - state.received_at_nanos).coerceAtLeast(0L) / 1_000_000_000.0
+
+        val burst_factor: Double = if (!state.is_broken) {
+            1.0
+        }
+
+        else {
+            when {
+                elapsed_seconds < 0.08 -> 1.0
+                elapsed_seconds < 0.15 -> 0.08
+                elapsed_seconds < 0.31 -> 0.95
+                elapsed_seconds < 0.39 -> 0.04
+                elapsed_seconds < 0.60 -> 0.72
+                else -> (0.18 + 0.82 * abs(sin(elapsed_seconds * 42.0))) *
+                        exp(-(elapsed_seconds - 0.60) * 2.1)
+            }
+        }
+
+        val brightness: Int = convert_brightness(100.0 * state.intensity * burst_factor)
+        update_glyph_frame(channels.associateWith { brightness })
     }
 
     // Timeline Processing Section
@@ -1183,18 +1760,17 @@ class MainService : Service() {
     }
 
     private fun build_timeline_internal(): Unit {
-        precomputed_events.clear()
-
         val event_changes: SortedMap<Long, MutableList<Pair<IntArray, Int>>> = sortedMapOf<Long, MutableList<Pair<IntArray, Int>>>()
-        maximum_timeline_ms = 0L
+        val compiled_events: SortedMap<Long, IntArray>                       = sortedMapOf<Long, IntArray>()
 
         for ((_, glyph) in glyph_map.entries) {
             process_glyph_events(glyph, event_changes)
         }
 
-        compile_events_into(event_changes, precomputed_events)
+        compile_events_into(event_changes, compiled_events)
 
-        maximum_timeline_ms = precomputed_events.keys.lastOrNull() ?: 0L
+        precomputed_events  = compiled_events
+        maximum_timeline_ms = compiled_events.keys.lastOrNull() ?: 0L
         timeline_built      = true
     }
 
@@ -1203,38 +1779,50 @@ class MainService : Service() {
         event_changes: MutableMap<Long, MutableList<Pair<IntArray, Int>>>
     ): Unit {
         val glyph_start: Long    = glyph.getDouble("start").toLong()
-        val glyph_duration: Long = glyph.getLong("duration")
+        val glyph_duration: Long = glyph.getDouble("duration").toLong()
         val track_name: String   = glyph.getString("track")
 
-        val channel_list: IntArray = get_channel_list(glyph, track_name) ?: return
+        val channel_groups: List<Pair<IntArray, Double>> = get_channel_level_groups(glyph, track_name) ?: return
 
         if (glyph.has("keyframes")) {
-            process_keyframes_glyph(
-                glyph,
-                channel_list,
-                glyph_start,
-                glyph_duration,
-                event_changes
-            )
+            for ((channel_list, level_multiplier) in channel_groups) {
+                process_keyframes_glyph(
+                    glyph,
+                    channel_list,
+                    glyph_start,
+                    glyph_duration,
+                    level_multiplier,
+                    event_changes
+                )
+            }
 
             return
         }
 
         if (glyph.has("brightness")) {
-            val start_brightness: Int = convert_brightness(glyph.getDouble("brightness"))
-            val end_time: Long        = glyph_start + glyph_duration
+            val base_brightness: Double = glyph.getDouble("brightness")
+            val end_time: Long          = glyph_start + glyph_duration
 
-            event_changes.getOrPut(glyph_start) { mutableListOf() }.add(channel_list to start_brightness)
-            event_changes.getOrPut(end_time) { mutableListOf() }.add(channel_list to -start_brightness)
+            for ((channel_list, level_multiplier) in channel_groups) {
+                val start_brightness: Int = convert_brightness(base_brightness * level_multiplier)
+
+                if (start_brightness <= 0) {
+                    continue
+                }
+
+                event_changes.getOrPut(glyph_start) { mutableListOf() }.add(channel_list to start_brightness)
+                event_changes.getOrPut(end_time) { mutableListOf() }.add(channel_list to -start_brightness)
+            }
         }
     }
 
     private fun process_keyframes_glyph(
-        glyph:          JSONObject,
-        channel_list:   IntArray,
-        glyph_start:    Long,
-        glyph_duration: Long,
-        event_changes:  MutableMap<Long, MutableList<Pair<IntArray, Int>>>
+        glyph:            JSONObject,
+        channel_list:     IntArray,
+        glyph_start:      Long,
+        glyph_duration:   Long,
+        level_multiplier: Double,
+        event_changes:    MutableMap<Long, MutableList<Pair<IntArray, Int>>>
     ): Unit {
         val keyframes_array: JSONArray = glyph.getJSONArray("keyframes")
         val easing: String             = glyph.optString("easing", "linear")
@@ -1255,18 +1843,21 @@ class MainService : Service() {
                     keyframes,
                     easing,
                     progress
-                )
+                ) * level_multiplier
             )
 
             if (current_brightness == last_brightness) {
                 continue
             }
 
-            if (last_brightness != -1) {
+            if (last_brightness > 0) {
                 event_changes.getOrPut(time) { mutableListOf() }.add(channel_list to -last_brightness)
             }
 
-            event_changes.getOrPut(time) { mutableListOf() }.add(channel_list to current_brightness)
+            if (current_brightness > 0) {
+                event_changes.getOrPut(time) { mutableListOf() }.add(channel_list to current_brightness)
+            }
+
             last_brightness = current_brightness
         }
 
@@ -1330,56 +1921,135 @@ class MainService : Service() {
         }
 
         cancel_animation_job()
-        current_timeline_position = start_ms.toDouble()
 
-        val initial_state: MutableMap<Int, Int> = mutableMapOf<Int, Int>()
+        val events_snapshot: SortedMap<Long, IntArray> = precomputed_events
+        val maximum_ms: Long                           = maximum_timeline_ms
+        val clamped_start_ms: Long                     = start_ms.coerceAtLeast(0L)
 
-        for ((time, event_array) in precomputed_events.headMap(start_ms + 1L)) {
-            for (index in event_array.indices step 2) {
-                initial_state[event_array[index]] = event_array[index + 1]
-            }
+        current_timeline_position = clamped_start_ms.toDouble()
+
+        if (backrooms_lamp_active) {
+            backrooms_lamp_was_playing = true
         }
 
-        val initial_frame: Map<Int, Int> = initial_state.filterValues { value: Int -> value > 0 }
-        update_glyph_frame(initial_frame)
+        val state: MutableMap<Int, Int> = timeline_state_at(events_snapshot, clamped_start_ms)
+        base_frame_channels             = state.filterValues { value: Int -> value > 0 }
+
+        if (!backrooms_lamp_active && !isolated_animation_active) {
+            update_composite_frame()
+        }
 
         animation_job = service_scope.launch(playback_dispatcher) {
             elevate_process_priority()
 
-            var last_real_time: Long = System.currentTimeMillis()
+            var last_processed_ms: Long = clamped_start_ms
+            var last_real_time: Long    = SystemClock.elapsedRealtime()
 
-            while (isActive && current_timeline_position <= maximum_timeline_ms) {
-                val current_time: Long = System.currentTimeMillis()
-                val delta_time: Long   = current_time - last_real_time
+            while (isActive && last_processed_ms < maximum_ms) {
+                delay(animation_step_ms)
 
-                last_real_time              = current_time
+                val current_time: Long = SystemClock.elapsedRealtime()
+                val delta_time: Long   = (current_time - last_real_time).coerceAtLeast(0L)
+
+                last_real_time             = current_time
                 current_timeline_position += delta_time * playback_speed
 
-                val previous_position: Long = (current_timeline_position - (delta_time * playback_speed)).toLong()
-                val events_in_window        = precomputed_events.subMap(
-                    previous_position,
-                    current_timeline_position.toLong() + 1L
+                val window_start: Long = last_processed_ms + 1L
+                val window_end: Long   = current_timeline_position.toLong() + 1L
+
+                if (window_end <= window_start) {
+                    continue
+                }
+
+                val events_in_window: SortedMap<Long, IntArray> = events_snapshot.subMap(
+                    window_start,
+                    window_end
                 )
+
+                last_processed_ms = window_end - 1L
+
+                if (events_in_window.isEmpty()) {
+                    continue
+                }
 
                 var frame_changed: Boolean = false
 
                 for (event_array in events_in_window.values) {
                     for (index in event_array.indices step 2) {
-                        initial_state[event_array[index]] = event_array[index + 1]
+                        state[event_array[index]] = event_array[index + 1]
                     }
 
                     frame_changed = true
                 }
 
                 if (frame_changed) {
-                    val current_frame: Map<Int, Int> = initial_state.filterValues { value: Int -> value > 0 }
+                    base_frame_channels = state.filterValues { value: Int -> value > 0 }
 
-                    update_glyph_frame(current_frame)
+                    if (!backrooms_lamp_active && !isolated_animation_active) {
+                        update_composite_frame()
+                    }
                 }
-
-                delay(animation_step_ms)
             }
         }
+    }
+
+    private fun timeline_state_at(
+        events_snapshot: SortedMap<Long, IntArray>,
+        position_ms:     Long
+    ): MutableMap<Int, Int> {
+        val state: MutableMap<Int, Int> = mutableMapOf<Int, Int>()
+
+        for ((_, event_array) in events_snapshot.headMap(position_ms + 1L)) {
+            for (index in event_array.indices step 2) {
+                state[event_array[index]] = event_array[index + 1]
+            }
+        }
+
+        return state
+    }
+
+    private fun restore_timeline_frame(position_ms: Long): Unit {
+        if (!timeline_built) {
+            base_frame_channels = emptyMap()
+
+            if (active_pulse_levels.isEmpty()) {
+                turn_off_all_channels()
+            }
+
+            else {
+                update_composite_frame()
+            }
+
+            return
+        }
+
+        base_frame_channels = timeline_state_at(precomputed_events, position_ms).filterValues { value: Int -> value > 0 }
+        update_composite_frame()
+    }
+
+    private fun update_composite_frame(): Unit {
+        if (active_pulse_levels.isEmpty()) {
+            update_glyph_frame(base_frame_channels)
+            return
+        }
+
+        val merged_channels: MutableMap<Int, Int> = base_frame_channels.toMutableMap()
+
+        for (pulse_channels in active_pulse_levels.values) {
+            for ((channel, brightness) in pulse_channels) {
+                if (brightness <= 0) {
+                    continue
+                }
+
+                val previous: Int = merged_channels[channel] ?: 0
+
+                if (brightness > previous) {
+                    merged_channels[channel] = brightness
+                }
+            }
+        }
+
+        update_glyph_frame(merged_channels)
     }
 
     private fun cancel_animation_job(): Unit {
@@ -1387,8 +2057,26 @@ class MainService : Service() {
         animation_job = null
     }
 
+    private fun cancel_pulse_jobs(): Unit {
+        for ((_, job) in pulse_jobs) {
+            job.cancel()
+        }
+
+        pulse_jobs.clear()
+        pulse_tokens.clear()
+        active_pulse_levels.clear()
+    }
+
     private fun stop_all(): Unit {
         cancel_animation_job()
+        cancel_pulse_jobs()
+
+        base_frame_channels        = emptyMap()
+        backrooms_lamp_active      = false
+        backrooms_lamp_state       = null
+        backrooms_lamp_job?.cancel()
+        backrooms_lamp_job         = null
+        backrooms_lamp_was_playing = false
 
         service_scope.launch(playback_dispatcher) {
             turn_off_all_channels()
@@ -1416,35 +2104,125 @@ class MainService : Service() {
         return track_map[track_name] ?: track_map[track_name.uppercase()]
     }
 
-    private fun get_channel_list(
+    private fun group_channel_pairs_by_level(
+        pairs: List<Pair<Int, Double>>
+    ): List<Pair<IntArray, Double>>? {
+        if (pairs.isEmpty()) {
+            return null
+        }
+
+        val grouped_channels: MutableMap<Int, MutableList<Int>> = mutableMapOf<Int, MutableList<Int>>()
+
+        for ((channel, raw_level) in pairs) {
+            if (!raw_level.isFinite()) {
+                continue
+            }
+
+            val quantized_level: Int = (raw_level.coerceIn(0.0, 1.0) * 1000.0).roundToInt()
+
+            if (quantized_level <= 0) {
+                continue
+            }
+
+            grouped_channels.getOrPut(quantized_level) { mutableListOf() }.add(channel)
+        }
+
+        if (grouped_channels.isEmpty()) {
+            return null
+        }
+
+        return grouped_channels.map { (quantized_level, channel_list) ->
+            channel_list.toIntArray() to (quantized_level / 1000.0)
+        }
+    }
+
+    private fun group_channels_by_level(
+        channels:     IntArray,
+        levels_array: JSONArray?
+    ): List<Pair<IntArray, Double>>? {
+        if (channels.isEmpty()) {
+            return null
+        }
+
+        if (levels_array == null || levels_array.length() != channels.size) {
+            return listOf(channels to 1.0)
+        }
+
+        val pairs: MutableList<Pair<Int, Double>> = mutableListOf<Pair<Int, Double>>()
+
+        for (index in channels.indices) {
+            pairs.add(channels[index] to levels_array.optDouble(index, 1.0))
+        }
+
+        return group_channel_pairs_by_level(pairs)
+    }
+
+    private fun get_channel_level_groups(
         glyph:      JSONObject,
         track_name: String
-    ): IntArray? {
+    ): List<Pair<IntArray, Double>>? {
         if (glyph.has("channels")) {
-            val channels_array: JSONArray? = glyph.optJSONArray("channels")
-
-            return IntArray(channels_array?.length() ?: 0) { index: Int ->
-                channels_array?.getInt(index) ?: 0
+            val channels_array: JSONArray = glyph.optJSONArray("channels") ?: return null
+            val channels: IntArray        = IntArray(channels_array.length()) { index: Int ->
+                channels_array.getInt(index)
             }
+
+            return group_channels_by_level(channels, glyph.optJSONArray("segment_levels"))
         }
 
         val full_track_channels: IntArray = resolve_track_channels(track_name) ?: return null
 
         if (!glyph.has("segments")) {
-            return full_track_channels
+            return group_channels_by_level(full_track_channels, glyph.optJSONArray("segment_levels"))
         }
 
-        val segments_array: JSONArray         = glyph.getJSONArray("segments")
-        val segments: IntArray                = IntArray(segments_array.length()) { index: Int -> segments_array.getInt(index) }
-        val result_channels: MutableList<Int> = mutableListOf<Int>()
+        val segments_array: JSONArray             = glyph.getJSONArray("segments")
+        val levels_array: JSONArray?              = glyph.optJSONArray("segment_levels")
+        val has_valid_levels: Boolean             = levels_array != null && levels_array.length() == segments_array.length()
+        val pairs: MutableList<Pair<Int, Double>> = mutableListOf<Pair<Int, Double>>()
 
-        segments.forEach { segment_index: Int ->
-            if (segment_index in full_track_channels.indices) {
-                result_channels.add(full_track_channels[segment_index])
+        for (index in 0 until segments_array.length()) {
+            val segment_index: Int = segments_array.getInt(index)
+
+            if (segment_index !in full_track_channels.indices) {
+                continue
             }
+
+            val raw_level: Double = if (has_valid_levels) {
+                levels_array!!.optDouble(index, 1.0)
+            }
+
+            else {
+                1.0
+            }
+
+            pairs.add(full_track_channels[segment_index] to raw_level)
         }
 
-        return result_channels.toIntArray()
+        return group_channel_pairs_by_level(pairs)
+    }
+
+    private fun is_matrix_device(device_identifier: String): Boolean {
+        return device_identifier == Glyph.DEVICE_23112 ||
+                device_identifier == Glyph.DEVICE_25111p ||
+                device_identifier.equals("23112", ignoreCase = true) ||
+                device_identifier.equals("25111p", ignoreCase = true) ||
+                device_identifier.equals("A024", ignoreCase = true) ||
+                device_identifier.equals("A069P", ignoreCase = true) ||
+                device_identifier.equals("A069B", ignoreCase = true)
+    }
+
+    private fun resolve_matrix_length(device_identifier: String): Int {
+        if (
+            device_identifier == Glyph.DEVICE_25111p ||
+            device_identifier.equals("25111p", ignoreCase = true) ||
+            device_identifier.equals("A069P", ignoreCase = true) ||
+            device_identifier.equals("A069B", ignoreCase = true)
+        ) {
+            return matrix_length_4a_pro
+        }
+
+        return matrix_length_3
     }
 
     private fun is_segmented_device(device_identifier: String): Boolean {
@@ -1486,6 +2264,34 @@ class MainService : Service() {
     private fun update_glyph_frame(active_channels: Map<Int, Int>): Unit {
         val device_identifier: String = current_device_identifier ?: return
 
+        publish_preview_snapshot(active_channels, true)
+
+        if (!is_hardware_output_enabled()) {
+            return
+        }
+
+        if (is_matrix_device(device_identifier)) {
+            val matrix_length: Int = resolve_matrix_length(device_identifier)
+            val maximum_value: Int = matrix_maximum_brightness.roundToInt()
+            val frame: IntArray    = IntArray(matrix_length * matrix_length)
+
+            for ((channel, brightness) in active_channels) {
+                if (channel in frame.indices) {
+                    frame[channel] = brightness.coerceIn(0, maximum_value)
+                }
+            }
+
+            try {
+                glyph_matrix_manager?.setAppMatrixFrame(frame)
+            }
+
+            catch (exception: Exception) {
+                Log.e(log_tag, "Matrix frame update failed: ${exception.message}")
+            }
+
+            return
+        }
+
         if (is_segmented_device(device_identifier)) {
             val segment_count: Int = resolve_segment_count(device_identifier)
             val colors: IntArray   = IntArray(segment_count) { index: Int -> active_channels[index] ?: 0 }
@@ -1506,6 +2312,27 @@ class MainService : Service() {
 
     private fun turn_off_all_channels(): Unit {
         val device_identifier: String = current_device_identifier ?: return
+
+        publish_preview_snapshot(emptyMap(), false)
+
+        if (!is_hardware_output_enabled()) {
+            return
+        }
+
+        if (is_matrix_device(device_identifier)) {
+            val matrix_length: Int = resolve_matrix_length(device_identifier)
+
+            try {
+                glyph_matrix_manager?.setAppMatrixFrame(IntArray(matrix_length * matrix_length))
+                glyph_matrix_manager?.closeAppMatrix()
+            }
+
+            catch (exception: Exception) {
+                Log.e(log_tag, "Matrix close failed: ${exception.message}")
+            }
+
+            return
+        }
 
         if (is_segmented_device(device_identifier)) {
             val segment_count: Int = resolve_segment_count(device_identifier)
@@ -1556,29 +2383,69 @@ class MainService : Service() {
 
             "ease_in_out" -> if (segment_progress < 0.5) 2.0 * segment_progress.pow(2) else 1.0 - (-2.0 * segment_progress + 2.0).pow(2) / 2.0
 
+            "ease_out_cubic" -> 1.0 - (1.0 - segment_progress).pow(3)
+
             else -> segment_progress
         }
 
         return previous_brightness + (next_brightness - previous_brightness) * eased_progress
     }
 
+    private fun current_maximum_brightness(): Double {
+        val device_identifier: String = current_device_identifier ?: return maximum_brightness
+
+        if (is_matrix_device(device_identifier)) {
+            return matrix_maximum_brightness
+        }
+
+        return maximum_brightness
+    }
+
     private fun convert_brightness(brightness: Double): Int {
-        return ((brightness.coerceIn(0.0, 100.0) / 100.0) * maximum_brightness).roundToInt()
+        return ((brightness.coerceIn(0.0, 100.0) / 100.0) * current_maximum_brightness()).roundToInt()
     }
 
     // Cleanup Section
     private fun cleanup(): Unit {
-        stop_all()
+        cancel_animation_job()
+        cancel_pulse_jobs()
+
+        base_frame_channels        = emptyMap()
+        backrooms_lamp_active      = false
+        backrooms_lamp_state       = null
+        backrooms_lamp_job?.cancel()
+        backrooms_lamp_job         = null
+        backrooms_lamp_was_playing = false
+        isolated_animation_active  = false
 
         is_glyph_initialized = false
-        is_session_opened     = false
-        active_client_socket  = null
+        is_session_opened    = false
+        active_client_socket = null
 
         connect_animation_job?.cancel()
         connect_animation_job = null
 
         glyph_manager?.closeSession()
         glyph_manager?.unInit()
+        glyph_manager = null
+
+        try {
+            glyph_matrix_manager?.closeAppMatrix()
+        }
+
+        catch (exception: Exception) {
+            Log.w(log_tag, "Error closing matrix display: ${exception.message}")
+        }
+
+        try {
+            glyph_matrix_manager?.unInit()
+        }
+
+        catch (exception: Exception) {
+            Log.w(log_tag, "Error uninitializing matrix manager: ${exception.message}")
+        }
+
+        glyph_matrix_manager = null
 
         try {
             server_socket?.close()
@@ -1625,10 +2492,6 @@ class MainService : Service() {
         service_scope.cancel()
         playback_executor.shutdown()
 
-        connection_sound?.release()
-        connection_sound = null
-
-        disconnection_sound?.release()
-        disconnection_sound = null
+        release_animation_sounds()
     }
 }
